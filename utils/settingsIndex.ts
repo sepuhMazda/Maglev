@@ -43,6 +43,14 @@ const e = (
 });
 
 const ALL_SETTINGS: SettingEntry[] = [
+  // Jetson server
+  e(
+    "jetson-server",
+    "Jetson server",
+    "jetson",
+    "Jetson server",
+    ["jetson", "remote", "server", "aria2", "tailscale", "samba", "download agent", "stream"],
+  ),
   // Debrid services
   e(
     "debrid-services",

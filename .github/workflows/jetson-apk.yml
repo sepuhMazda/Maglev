@@ -1,0 +1,172 @@
+name: Build Maglev Jetson APK (arm64)
+
+on:
+  push:
+    branches: [jetson]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: jetson-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust-android:
+    name: Rust Android (arm64-v8a)
+    uses: ./.github/workflows/_rust-android.yml
+    with:
+      abis: arm64-v8a
+      cache-so: true
+      save-cache: true
+
+  apk:
+    name: Build Signed APK (arm64-v8a)
+    needs: rust-android
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      GRADLE_OPTS: "-Xmx4g -Dorg.gradle.jvmargs=-Xmx4g -Dorg.gradle.daemon=false -Dorg.gradle.caching=true"
+      MAGLEV_ABIS: arm64-v8a
+      MAGLEV_APP_VARIANT: jetson
+      JETSON_BUILD_NUMBER: ${{ github.run_number }}
+      CMAKE_C_COMPILER_LAUNCHER: ccache
+      CMAKE_CXX_COMPILER_LAUNCHER: ccache
+      CCACHE_COMPILERCHECK: "string:ndk-27.1.12297006"
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_SLOPPINESS: include_file_mtime,include_file_ctime,time_macros
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Verify signing secrets are configured
+        env:
+          HAS_KS: ${{ secrets.JETSON_KEYSTORE_BASE64 != '' }}
+          HAS_KP: ${{ secrets.JETSON_KEYSTORE_PASSWORD != '' }}
+          HAS_KA: ${{ secrets.JETSON_KEY_ALIAS != '' }}
+          HAS_KEYP: ${{ secrets.JETSON_KEY_PASSWORD != '' }}
+        run: |
+          if [ "$HAS_KS" != "true" ] || [ "$HAS_KP" != "true" ] || [ "$HAS_KA" != "true" ] || [ "$HAS_KEYP" != "true" ]; then
+            echo "::error::Missing one or more JETSON_KEYSTORE_* / JETSON_KEY_* repository secrets."
+            exit 1
+          fi
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Restore npm cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.npm
+          key: jetson-npm-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
+          restore-keys: jetson-npm-${{ runner.os }}-
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Install Android NDK 27.1.12297006
+        run: |
+          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses >/dev/null 2>&1 || true
+          NDK="ndk;27.1.12297006"
+          for i in 1 2 3; do
+            yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --install "$NDK" >/dev/null && break
+            echo "NDK install attempt $i failed, retrying"
+            rm -rf "$ANDROID_HOME/ndk/27.1.12297006"
+            sleep 15
+          done
+          test -f "$ANDROID_HOME/ndk/27.1.12297006/source.properties"
+
+      - name: C++ compile cache (ccache)
+        uses: hendrikmuhs/ccache-action@v1.2.27
+        with:
+          key: jetson-android-arm64
+          max-size: 2G
+          save: true
+
+      - name: Download jniLibs (arm64-v8a)
+        uses: actions/download-artifact@v8
+        with:
+          pattern: jniLibs-*
+          merge-multiple: true
+          path: modules/maglev-engine/android/src/main/jniLibs
+
+      - name: Verify libmaglev_core.so
+        run: |
+          test -f modules/maglev-engine/android/src/main/jniLibs/arm64-v8a/libmaglev_core.so
+          ls -lh modules/maglev-engine/android/src/main/jniLibs/arm64-v8a/
+
+      - name: Install npm dependencies
+        run: npm ci --legacy-peer-deps || npm install --legacy-peer-deps
+
+      - name: TypeScript check (touched files)
+        run: npx tsc --noEmit
+
+      - name: Fetch filter lists and scriptlet resources
+        run: |
+          node scripts/build-filter-lists.js
+          node scripts/build-filter-resources.js
+
+      - name: Prebuild Android project
+        run: npx expo prebuild --platform android --clean
+
+      - name: Build signed release APK
+        env:
+          KEYSTORE_B64: ${{ secrets.JETSON_KEYSTORE_BASE64 }}
+          MAGLEV_KEYSTORE_PATH: ${{ runner.temp }}/jetson.jks
+          MAGLEV_KEYSTORE_PASSWORD: ${{ secrets.JETSON_KEYSTORE_PASSWORD }}
+          MAGLEV_KEY_ALIAS: ${{ secrets.JETSON_KEY_ALIAS }}
+          MAGLEV_KEY_PASSWORD: ${{ secrets.JETSON_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$KEYSTORE_B64" | base64 -d > "$MAGLEV_KEYSTORE_PATH"
+          chmod 600 "$MAGLEV_KEYSTORE_PATH"
+          cd android
+          chmod +x gradlew
+          bash ../scripts/ci/gradle-retry.sh assembleRelease --stacktrace
+          ccache --show-stats || true
+
+      - name: Verify APK signature and package ID
+        env:
+          KEYSTORE_B64: ${{ secrets.JETSON_KEYSTORE_BASE64 }}
+          MAGLEV_KEYSTORE_PATH: ${{ runner.temp }}/jetson.jks
+          MAGLEV_KEYSTORE_PASSWORD: ${{ secrets.JETSON_KEYSTORE_PASSWORD }}
+          MAGLEV_KEY_ALIAS: ${{ secrets.JETSON_KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+          APKSIGNER=$(ls -d "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -n 1)
+          AAPT2=$(ls -d "$ANDROID_HOME"/build-tools/*/aapt2 | sort -V | tail -n 1)
+          WANT_CERT=$(keytool -exportcert -keystore "$MAGLEV_KEYSTORE_PATH" -storepass "$MAGLEV_KEYSTORE_PASSWORD" -alias "$MAGLEV_KEY_ALIAS" | sha256sum | cut -d' ' -f1)
+          APK=$(ls android/app/build/outputs/apk/release/*arm64-v8a*.apk | head -n 1)
+          test -f "$APK"
+          CERTS=$("$APKSIGNER" verify --print-certs --verbose "$APK")
+          echo "$CERTS"
+          GOT_CERT=$(echo "$CERTS" | sed -n 's/^.*certificate SHA-256 digest: //p' | sort -u | paste -sd' ' -)
+          PKG=$("$AAPT2" dump packagename "$APK")
+          echo "APK=$APK PKG=$PKG"
+          [ "$GOT_CERT" = "$WANT_CERT" ] || { echo "::error::APK signer mismatch"; exit 1; }
+          [ "$PKG" = "com.maglev.jetson" ] || { echo "::error::Expected package com.maglev.jetson, got $PKG"; exit 1; }
+          mkdir -p dist-apk
+          cp "$APK" dist-apk/Maglev-Jetson-arm64-v8a.apk
+          ls -lh dist-apk/Maglev-Jetson-arm64-v8a.apk
+
+      - name: Remove temporary keystore
+        if: always()
+        run: rm -f "${{ runner.temp }}/jetson.jks"
+
+      - name: Upload signed APK artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: maglev-jetson-arm64-apk
+          path: dist-apk/Maglev-Jetson-arm64-v8a.apk
+          retention-days: 30

@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { StyleSheet, Text, View } from 'react-native';
+import { Linking, StyleSheet, Text, View } from 'react-native';
 import { getCookies, sanitizeFileName, type FoundItem, type StreamProbe } from 'maglev-engine';
 import { useTheme } from '../../context/ThemeContext';
 import { useMaglevEngine } from '../../context/EngineContext';
@@ -23,6 +23,7 @@ import { audioLabel, buildSelection, defaultAudio, isAudioOnly, needsAudioPicker
 import { preferredStreamName } from './defaultName';
 import { getBrowserPrefs } from '../../utils/prefs/browser';
 import { browserTag, statsOption } from '../../utils/stats/tag';
+import { canSendUrlToJetson, jetsonStatusUrl, sendToJetson, useJetsonConfigured } from '../../utils/jetson';
 
 type Phase = 'probing' | 'ready' | 'error' | 'adding';
 
@@ -83,11 +84,13 @@ export function StreamSheet({ item, pageTitle, userAgent = '', pageUrl = '', onC
       // still answering is dropped too.
       token.current++;
       setPhase('probing');
+      setSendingJetson(false);
       return;
     }
     const mine = ++token.current;
     editedRef.current = false;
     startedRef.current = false;
+    setSendingJetson(false);
     setPhase('probing');
     setProbe(null);
     setMessage(null);
@@ -169,10 +172,70 @@ export function StreamSheet({ item, pageTitle, userAgent = '', pageUrl = '', onC
 
   // Declared before the early return: the sheet mounts with no item and gets one later, so a hook below it would change the hook count.
   const settleMorph = useMorphSettle();
+  const jetsonConfigured = useJetsonConfigured();
+  const [sendingJetson, setSendingJetson] = useState(false);
   if (!it) return null;
-  const adding = phase === 'adding';
+  const adding = phase === 'adding' || sendingJetson;
+  const showJetson = jetsonConfigured && canSendUrlToJetson(accepted.current?.url ?? it.url);
   const mobileNote = phase === 'ready' ? mobileDataLine(onMeteredNetwork, settings.network.wifiOnly, variant?.estBytes ?? null, false) : null;
   const askAudio = probe ? needsAudioPicker(variant, probe.audioTracks) : false;
+
+  const sendJetson = async () => {
+    if (sendingJetson || startedRef.current) return;
+    startedRef.current = true;
+    const mine = token.current;
+    setSendingJetson(true);
+    setMessage(null);
+    haptic('commit');
+    try {
+      const ok = accepted.current;
+      const startUrl = ok?.url ?? it.url;
+      const headers = await streamHeaders({
+        url: startUrl,
+        pageUrl: it.pageUrl || pageUrl,
+        referer: it.referer,
+        noReferer: it.noReferer,
+        userAgent: ok?.userAgent ?? (it.userAgent || userAgent),
+      });
+      if (mine !== token.current) return;
+      const selectedAudio = probe?.audioTracks.find((tr) => tr.id === audioId) ?? null;
+      const cleanName = sanitizeFileName(name.trim() || probe?.title || it.name || '');
+      const res = await sendToJetson({
+        url: startUrl,
+        filename: cleanName || undefined,
+        mode: 'stream',
+        headers,
+        qualityHeight: variant?.height ?? undefined,
+        audioOnly: variant ? isAudioOnly(variant) : false,
+        audioLang: selectedAudio?.lang ?? undefined,
+      });
+      if (mine !== token.current) return;
+      setSendingJetson(false);
+      if (res.ok) {
+        haptic('done');
+        (onStarted ?? onClose)();
+        const statusUrl = jetsonStatusUrl();
+        afterSheetCloses(() =>
+          showNotice(
+            statusUrl
+              ? { message: `Sent to Jetson (${res.engine})`, actionLabel: 'Status', onAction: () => void Linking.openURL(statusUrl) }
+              : { message: `Sent to Jetson (${res.engine})` },
+            4000,
+          ),
+        );
+        return;
+      }
+      haptic('fail');
+      setMessage(`Jetson: ${res.error}`);
+      startedRef.current = false;
+    } catch {
+      if (mine !== token.current) return;
+      setSendingJetson(false);
+      haptic('fail');
+      setMessage('Jetson: unexpected error while sending stream.');
+      startedRef.current = false;
+    }
+  };
 
   const start = async () => {
     if (phase !== 'ready' || !probe || !variant) return;
@@ -308,11 +371,22 @@ export function StreamSheet({ item, pageTitle, userAgent = '', pageUrl = '', onC
             }}
             disabled={adding}
           />
+          {showJetson ? (
+            <Button
+              label="Jetson"
+              icon="cloud"
+              variant="secondary"
+              compact
+              loading={sendingJetson}
+              disabled={adding}
+              onPress={() => void sendJetson()}
+            />
+          ) : null}
           {phase === 'error' ? (
             canRetry ? <Button label="Try again" onPress={() => setTries((n) => n + 1)} /> : <Button label="Close" onPress={onClose} />
           ) : (
             <View style={styles.startCell}>
-              <MorphButton label="Start" morphed={adding} disabled={phase !== 'ready' || !variant || doesntFit || folderMissing} onPress={() => void start()} />
+              <MorphButton label="Start" morphed={phase === 'adding'} disabled={phase !== 'ready' || !variant || doesntFit || folderMissing || sendingJetson} onPress={() => void start()} />
             </View>
           )}
         </View>
@@ -328,6 +402,6 @@ const makeStyles = (c: ThemeColors) =>
     cards: { gap: spacing.sm },
     label: { ...type.bodyStrong, fontSize: type.size.md, color: c.textMuted },
     meta: { ...type.mono, fontSize: type.size.sm, color: c.textMuted },
-    actions: { flexDirection: 'row', justifyContent: 'flex-end', alignItems: 'center', gap: spacing.sm, marginTop: spacing.md },
+    actions: { flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'flex-end', alignItems: 'center', gap: spacing.sm, marginTop: spacing.md },
     startCell: { flex: 1, minWidth: 120 },
   });

@@ -219,6 +219,7 @@ function AppNavigation() {
           <Stack.Screen name="settings/downloads" />
           <Stack.Screen name="settings/feeds" />
           <Stack.Screen name="settings/interface" />
+          <Stack.Screen name="settings/jetson" />
           <Stack.Screen name="settings/licenses" />
           <Stack.Screen name="settings/network" />
           <Stack.Screen name="settings/network-advanced" />

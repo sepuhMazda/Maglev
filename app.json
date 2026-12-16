@@ -225,6 +225,7 @@
       "./plugins/withCleartextLan.js",
       "./plugins/withReleaseSigning.js",
       "./plugins/withPrBuild.js",
+      "./plugins/withJetsonBuild.js",
       "./plugins/withSelfUpdate.js"
     ],
     "experiments": {

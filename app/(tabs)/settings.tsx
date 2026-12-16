@@ -30,6 +30,8 @@ import { SettingsFocusProvider } from '../../components/settings/settingsFocus';
 import { SETTINGS_INDEX } from '../../utils/settingsIndex';
 import { StopMaglevDialog, StopMaglevRow } from '../../components/settings/StopMaglev';
 import { SettingsSearchField, SettingsSearchResults } from '../../components/settings/SettingsSearch';
+import { useJetsonConfigured, useJetsonEndpoint } from '../../utils/jetson';
+import { hostOf } from '../../utils/ownNetwork';
 
 const ACCENT_LABEL = {
   lime: 'Lime',
@@ -75,6 +77,13 @@ function DebridRow() {
     }, [reload]),
   );
   return <SettingsRow icon="cloud" title={debridSettingsCopy.rowTitle} value={hubValue(accounts, debridOn(settings.debrid))} route="debrid" />;
+}
+
+function JetsonRow() {
+  const configured = useJetsonConfigured();
+  const endpoint = useJetsonEndpoint();
+  const label = configured ? hostOf(endpoint) || 'Configured' : 'Not set up';
+  return <SettingsRow icon="cloud" title="Jetson server" value={label} route="jetson" />;
 }
 
 /** Storage row: the only row that reads the engine, kept apart so the rest of the list stays still. */
@@ -357,6 +366,7 @@ export default function SettingsIndex() {
                 <SettingsRow {...downloadsRow} />
                 <SettingsRow {...videoSitesRow} />
                 <DebridRow />
+                <JetsonRow />
                 <SettingsRow {...speedRow} />
                 <StorageRow />
                 <SettingsRow {...scheduleRow} />

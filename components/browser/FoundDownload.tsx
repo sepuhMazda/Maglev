@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { StyleSheet, Text, View } from 'react-native';
+import { Linking, StyleSheet, Text, View } from 'react-native';
 import { getCookies, maglevEngine, sanitizeFileName, type DownloadOptions, type DownloadSnapshot, type UrlProbe } from 'maglev-engine';
 import { useTheme } from '../../context/ThemeContext';
 import { useMaglevEngine } from '../../context/EngineContext';
@@ -25,6 +25,7 @@ import { categoryIdForFolder } from '../../utils/sortDestination';
 import { RELINK, looksLikeSameFile, relinkOutcome } from '../transfers/relink';
 import { RelinkChoice } from '../transfers/RelinkChoice';
 import { partsSegments } from '../../utils/prefs/linkDownloads';
+import { canSendUrlToJetson, jetsonStatusUrl, sendToJetson, useJetsonConfigured } from '../../utils/jetson';
 
 /** A file the browser found, or one a page offered as a download. */
 export interface DownloadTarget {
@@ -119,10 +120,12 @@ export function FoundDownloadSheet({
     if (!url || !target) {
       // Closed: nothing is ready any more, so the space check stops reading until a file is tapped again.
       setPhase('probing');
+      setSendingJetson(false);
       return;
     }
     editedRef.current = false;
     startedRef.current = false;
+    setSendingJetson(false);
     setPhase('probing');
     setProbe(null);
     setMessage(null);
@@ -188,6 +191,8 @@ export function FoundDownloadSheet({
   // Every hook runs before the early return: the sheet renders with no target first, and a hook that only ran once a
   // file was tapped changed the hook count between renders, which React treats as a crash.
   const root = useSaveRoot();
+  const jetsonConfigured = useJetsonConfigured();
+  const [sendingJetson, setSendingJetson] = useState(false);
   if (!t) return null;
   const offerRelink = relink != null && phase === 'ready' && looksLikeSameFile(relink.download, { name: probe?.name ?? t.name, size });
 
@@ -227,9 +232,56 @@ export function FoundDownloadSheet({
   };
 
   const mobileNote = phase === 'ready' ? mobileDataLine(onMeteredNetwork, settings.network.wifiOnly, size) : null;
-  const adding = phase === 'adding';
+  const adding = phase === 'adding' || sendingJetson;
+  const showJetson = jetsonConfigured && !t.fromPage && canSendUrlToJetson(t.url);
   const folder = sub != null && root ? saveFolder(root, sub) : null;
   const folderMissing = sub != null && folder == null;
+
+  const sendJetson = async () => {
+    if (sendingJetson || startedRef.current || relinking) return;
+    startedRef.current = true;
+    const mine = token.current;
+    setSendingJetson(true);
+    setMessage(null);
+    haptic('commit');
+    try {
+      const clean = sanitizeFileName(name.trim() || probe?.name || t.name || '');
+      const headers = await downloadHeaders(t);
+      if (mine !== token.current) return;
+      const res = await sendToJetson({
+        url: t.url,
+        filename: clean || undefined,
+        mode: 'auto',
+        headers,
+        expectedSize: size,
+      });
+      if (mine !== token.current) return;
+      setSendingJetson(false);
+      if (res.ok) {
+        haptic('done');
+        onClose();
+        const statusUrl = jetsonStatusUrl();
+        afterSheetCloses(() =>
+          showNotice(
+            statusUrl
+              ? { message: `Sent to Jetson (${res.engine})`, actionLabel: 'Status', onAction: () => void Linking.openURL(statusUrl) }
+              : { message: `Sent to Jetson (${res.engine})` },
+            4000,
+          ),
+        );
+        return;
+      }
+      haptic('fail');
+      setMessage(`Jetson: ${res.error}`);
+      startedRef.current = false;
+    } catch {
+      if (mine !== token.current) return;
+      setSendingJetson(false);
+      haptic('fail');
+      setMessage('Jetson: unexpected error while sending download.');
+      startedRef.current = false;
+    }
+  };
 
   const start = async () => {
     if (startedRef.current) return;
@@ -328,13 +380,24 @@ export function FoundDownloadSheet({
         {message ? <Banner tone="danger" title={message} /> : null}
         <View style={styles.actions}>
           <Button label="Cancel" variant="ghost" onPress={dismiss} disabled={adding || relinking} />
+          {showJetson ? (
+            <Button
+              label="Jetson"
+              icon="cloud"
+              variant="secondary"
+              compact
+              loading={sendingJetson}
+              disabled={adding || relinking}
+              onPress={() => void sendJetson()}
+            />
+          ) : null}
           {phase === 'error' ? (
             <Button label="Try again" onPress={() => setTries((n) => n + 1)} />
           ) : (
             <Button
               label="Start"
-              loading={adding}
-              disabled={phase !== 'ready' || doesntFit || folderMissing || relinking}
+              loading={phase === 'adding'}
+              disabled={phase !== 'ready' || doesntFit || folderMissing || relinking || sendingJetson}
               onPress={() => void start()}
             />
           )}
@@ -348,5 +411,5 @@ const makeStyles = (c: ThemeColors) =>
   StyleSheet.create({
     body: { gap: spacing.sm },
     meta: { ...type.mono, fontSize: type.size.sm, color: c.textMuted },
-    actions: { flexDirection: 'row', justifyContent: 'flex-end', gap: spacing.sm, marginTop: spacing.md },
+    actions: { flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'flex-end', gap: spacing.sm, marginTop: spacing.md },
   });
